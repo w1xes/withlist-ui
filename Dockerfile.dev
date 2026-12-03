@@ -1,10 +1,11 @@
-FROM node:20-alpine
+# Development image for docker-compose.yml. Node version: the same as in Dockerfile and .nvmrc.
+FROM node:24.22.1-alpine3.24
   
   WORKDIR /app
   
   COPY package*.json ./
   
-  RUN npm install
+  RUN npm ci --no-audit --no-fund
   
   COPY . .
   
@@ -12,11 +13,11 @@ FROM node:20-alpine
   
   CMD ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
 
-#   docker build -f Dockerfile.dev -t vue-app-dev .
+#   docker build -f Dockerfile.dev -t vue-app-dev:local .
 
-#   docker run -d \                                
+#   docker run -d \
 #   --name vue-frontend-dev \
 #   -p 5173:5173 \
-#   -v $(pwd):/app \
+#   -v "$(pwd):/app" \
 #   -v /app/node_modules \
-#   vue-app-dev
+#   vue-app-dev:local

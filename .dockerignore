@@ -1,0 +1,19 @@
+# Vite reads .env* at build time and would bake VITE_* values from them into the bundle.
+.env
+.env.*
+*.local
+
+node_modules
+dist
+dist-ssr
+*.log
+
+.git
+.github
+.vscode
+.idea
+*.md
+Dockerfile
+Dockerfile.dev
+.dockerignore
+docker-compose.yml
