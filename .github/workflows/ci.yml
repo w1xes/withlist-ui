@@ -1,0 +1,286 @@
+name: UI CI
+
+# Cheapest checks first: lint, type check, build, image. A push to main also publishes the image
+# and, when the repository variable DEPLOY_ENABLED is "true", releases it to staging and then to
+# production.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: UI lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
+      - run: npm run lint
+
+  types:
+    name: UI typecheck
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
+      - run: npm run typecheck
+
+  build:
+    name: UI build
+    needs: types
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
+      - run: npm run build
+      - name: Upload production bundle
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: withlist-ui-dist
+          path: dist/
+          if-no-files-found: error
+
+  # One image for both environments: the API address is not built in. The container reads API_BASE
+  # when it starts.
+  image:
+    name: UI image
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      # Digest behind sha-<commit>. The release checks it, so production gets what staging got.
+      digest: ${{ steps.published.outputs.digest || steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up QEMU for arm64
+        if: github.event_name != 'pull_request'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: tonistiigi/binfmt:qemu-v10.2.3
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.1
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Look for an image of this commit in the registry
+        id: published
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+        run: bash .github/scripts/published-image.sh
+      - name: Image tags and labels
+        id: meta
+        if: steps.published.outputs.digest == ''
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=auto
+          # sha-<commit> is the tag that gets deployed. Only a push to main publishes it (a pull
+          # request builds without pushing), so a later v* tag run cannot rebuild and overwrite it.
+          # "latest" comes only with a v* tag, and nothing deploys it.
+          tags: |
+            type=sha,prefix=sha-,format=long,enable=${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+            type=raw,value=main,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+      - name: Build and publish image
+        id: build
+        if: steps.published.outputs.digest == ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: false
+
+  # Releases run only for pushes to main and only after DEPLOY_ENABLED is switched on, so the
+  # workflow can be merged before the environments are set up.
+  staging:
+    name: Staging
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    # One release at a time per environment; a running one is never cancelled.
+    concurrency:
+      group: deploy-staging
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/release.yml
+    with:
+      sha: ${{ github.sha }}
+      digest: ${{ needs.image.outputs.digest }}
+      environment: staging
+    # Required for the environment secrets to reach the jobs of the called workflow.
+    secrets: inherit
+
+  production:
+    name: Production
+    # Skipped unless deploy and smoke test of staging succeeded.
+    needs: [image, staging]
+    # The results are checked by name: a skipped job inside the staging call must not make the
+    # implicit success() skip this job.
+    if: >-
+      !cancelled() && needs.image.result == 'success' && needs.staging.result == 'success' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    # Shared with the rollback workflow. A release that waits for approval holds this group:
+    # approve or reject it before starting a rollback.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/release.yml
+    with:
+      sha: ${{ github.sha }}
+      digest: ${{ needs.image.outputs.digest }}
+      environment: production
+    secrets: inherit
+
+  # Writes released-<commit>, the proof the rollback workflow asks for, only after the whole
+  # production release succeeded. A job of its own, so that no deploy job can write to the registry;
+  # it names no environment, so it asks for no approval and records no deployment.
+  mark-released:
+    name: Mark production release
+    needs: [image, production]
+    # By name, for the same reason as above: jobs were skipped earlier in this run.
+    if: >-
+      !cancelled() && needs.image.result == 'success' && needs.production.result == 'success' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the released image
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_DIGEST: ${{ needs.image.outputs.digest }}
+        run: bash .github/scripts/mark-released.sh
+
+  # Informational only: findings and failures of this job do not block anything.
+  scan:
+    name: UI image scan
+    continue-on-error: true
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.1
+      - name: Build image for scanning
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          platforms: linux/amd64
+          tags: withlist-ui:scan
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+          provenance: false
+          sbom: false
+      - name: Trivy report (table)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: withlist-ui:scan
+          format: table
+          output: trivy-report.txt
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '0'
+      - name: Trivy report (JSON)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: withlist-ui:scan
+          format: json
+          output: trivy-report.json
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '0'
+      - name: Summarize findings by source
+        if: always()
+        run: |
+          [ -f trivy-report.json ] || exit 0
+          {
+            echo '### Trivy findings by source'
+            echo
+            echo '| Class | Target | Findings |'
+            echo '| --- | --- | --- |'
+            jq -r '.Results[]? | "| \(.Class) | \(.Target) | \((.Vulnerabilities // []) | length) |"' trivy-report.json
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ui-trivy-report
+          path: |
+            trivy-report.txt
+            trivy-report.json
+          if-no-files-found: ignore
