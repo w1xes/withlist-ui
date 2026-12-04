@@ -15,13 +15,12 @@ RUN npm run build
 FROM nginx:1.30.8-alpine3.24
 
 # Runtime configuration, so one image serves every environment. The entrypoint of the base image
-# runs /docker-entrypoint.d/, fills /etc/nginx/templates/*.template from the environment and then
+# fills /etc/nginx/templates/*.template from the environment and then
 # execs CMD (nginx in the foreground as PID 1).
 ENV PORT=80 \
     API_BASE=http://localhost:8000 \
     NGINX_ENVSUBST_FILTER='^(PORT|API_BASE|GIT_SHA)$'
 
-COPY --chmod=755 nginx/entrypoint.d/15-check-runtime-config.sh /docker-entrypoint.d/
 COPY nginx/templates/ /etc/nginx/templates/
 COPY --from=build /app/dist /usr/share/nginx/html
 

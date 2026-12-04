@@ -16,8 +16,7 @@ server {
     gzip_types text/plain text/css application/javascript application/json image/svg+xml;
 
     # Runtime configuration for the browser, loaded by index.html before the app. It differs per
-    # environment, so it must never be cached. The value is checked at container start by
-    # /docker-entrypoint.d/15-check-runtime-config.sh and cannot break out of the string.
+    # environment, so it must never be cached. API_BASE is pasted into the string as is.
     location = /config.js {
         default_type application/javascript;
         add_header Cache-Control "no-store" always;
