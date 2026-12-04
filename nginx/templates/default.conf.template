@@ -1,0 +1,56 @@
+# Template: the entrypoint of the official nginx image fills in PORT, API_BASE and GIT_SHA at
+# container start and writes the result to /etc/nginx/conf.d/default.conf. NGINX_ENVSUBST_FILTER in
+# the Dockerfile limits substitution to these three names, so nginx variables such as $uri stay.
+server {
+    listen 0.0.0.0:${PORT};
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    server_tokens off;
+
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 256;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+    # Runtime configuration for the browser, loaded by index.html before the app. It differs per
+    # environment, so it must never be cached. The value is checked at container start by
+    # /docker-entrypoint.d/15-check-runtime-config.sh and cannot break out of the string.
+    location = /config.js {
+        default_type application/javascript;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        return 200 'window.APP_CONFIG = {apiBase: "${API_BASE}"};';
+    }
+
+    # Which commit this image was built from.
+    location = /version {
+        default_type application/json;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        return 200 '{"sha":"${GIT_SHA}"}';
+    }
+
+    # Vue router uses history mode: a path that is not a file gets index.html, so a reload on any
+    # route works. index.html must be revalidated, otherwise browsers keep an old bundle name.
+    location / {
+        try_files $uri /index.html;
+        add_header Cache-Control "no-cache" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    }
+
+    # Vite puts a content hash in every file name under /assets/, so these files never change.
+    # A missing asset must be a real 404, not index.html with status 200.
+    location /assets/ {
+        try_files $uri =404;
+        # No "always": error responses (404) must not get the immutable cache header.
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    }
+}

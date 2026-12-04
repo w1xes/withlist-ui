@@ -1,0 +1,96 @@
+name: UI release
+
+# Releases one published image to one environment. Called from ci.yml, first for staging and then
+# for production, with the same commit SHA and image digest, so both environments run the same
+# image. The API address is not part of the image: each Render service sets its own API_BASE.
+# The UI has no database, so there is no migration step.
+#
+# The secrets used here are secrets of the GitHub environments. A job gets them because it names the
+# environment and because the calling job passes "secrets: inherit".
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: Full commit SHA whose image sha-<sha> is released
+        required: true
+        type: string
+      digest:
+        description: Digest of that image, as published by this run
+        required: true
+        type: string
+      environment:
+        description: staging or production
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}:sha-${{ inputs.sha }}
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.environment }}
+    # Any other value would make GitHub create a new environment with no protection rules.
+    # "!cancelled()": jobs skipped earlier in the calling workflow must not skip this one. The caller
+    # starts the production release only after staging succeeded.
+    if: ${{ !cancelled() && (inputs.environment == 'staging' || inputs.environment == 'production') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Production has required reviewers: this job waits for approval before it starts.
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.APP_URL }}
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # In production this runs after the approval, which may come long after the run started.
+      - name: Refuse to release over a newer commit
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+          EXPECTED_SHA: ${{ inputs.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/refuse-older-release.sh
+      - name: Check that the tag still points at the built image
+        env:
+          EXPECTED_DIGEST: ${{ inputs.digest }}
+        run: bash .github/scripts/verify-image.sh
+      - name: Trigger the Render deploy
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: bash .github/scripts/trigger-deploy.sh
+      - name: Wait until the service serves this commit
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: bash .github/scripts/wait-for-version.sh
+
+  # A failure here fails the staging release, so production is not offered for approval.
+  smoke-staging:
+    name: Smoke test staging
+    if: inputs.environment == 'staging'
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Needed only to read the APP_URL variable of the environment.
+    environment: staging
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check the running service
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: bash .github/scripts/smoke-ui.sh
