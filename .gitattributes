@@ -1,3 +1,2 @@
-# Files copied into the Linux image: keep LF even with core.autocrlf=true.
-*.sh text eol=lf
+# Copied into the Linux image: keep LF even with core.autocrlf=true.
 *.template text eol=lf

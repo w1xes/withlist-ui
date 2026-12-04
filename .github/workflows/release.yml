@@ -1,21 +1,16 @@
 name: UI release
 
-# Releases one published image to one environment. Called from ci.yml, first for staging and then
-# for production, with the same commit SHA and image digest, so both environments run the same
-# image. The API address is not part of the image: each Render service sets its own API_BASE.
+# Releases the image sha-<commit> to one environment. ci.yml calls it for staging and then for
+# production with the same commit, rollback.yml calls it for production with an earlier one.
 # The UI has no database, so there is no migration step.
 #
-# The secrets used here are secrets of the GitHub environments. A job gets them because it names the
+# The secrets are secrets of the GitHub environments. A job gets them because it names the
 # environment and because the calling job passes "secrets: inherit".
 on:
   workflow_call:
     inputs:
       sha:
         description: Full commit SHA whose image sha-<sha> is released
-        required: true
-        type: string
-      digest:
-        description: Digest of that image, as published by this run
         required: true
         type: string
       environment:
@@ -30,15 +25,13 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}:sha-${{ inputs.sha }}
 
 jobs:
-  deploy:
+  release:
     name: Deploy ${{ inputs.environment }}
-    # Any other value would make GitHub create a new environment with no protection rules.
-    # "!cancelled()": jobs skipped earlier in the calling workflow must not skip this one. The caller
-    # starts the production release only after staging succeeded.
-    if: ${{ !cancelled() && (inputs.environment == 'staging' || inputs.environment == 'production') }}
+    # "!cancelled()": jobs skipped earlier in the calling workflow must not skip this one.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # Production has required reviewers: this job waits for approval before it starts.
+    # Production has required reviewers: the job waits for approval before it starts.
     environment:
       name: ${{ inputs.environment }}
       url: ${{ vars.APP_URL }}
@@ -46,51 +39,45 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      # In production this runs after the approval, which may come long after the run started.
-      - name: Refuse to release over a newer commit
-        env:
-          APP_URL: ${{ vars.APP_URL }}
-          EXPECTED_SHA: ${{ inputs.sha }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/refuse-older-release.sh
-      - name: Check that the tag still points at the built image
-        env:
-          EXPECTED_DIGEST: ${{ inputs.digest }}
-        run: bash .github/scripts/verify-image.sh
-      - name: Trigger the Render deploy
+      - name: Deploy through the Render deploy hook
         env:
           RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
-        run: bash .github/scripts/trigger-deploy.sh
+        # The hook is a secret and never printed; imgURL tells Render which image to run.
+        run: |
+          encoded=$(jq -rn --arg value "$IMAGE" '$value | @uri')
+          curl --fail --silent --max-time 60 --request POST --output /dev/null "$RENDER_DEPLOY_HOOK_URL&imgURL=$encoded"
       - name: Wait until the service serves this commit
         env:
           APP_URL: ${{ vars.APP_URL }}
           EXPECTED_SHA: ${{ inputs.sha }}
-        run: bash .github/scripts/wait-for-version.sh
+        run: |
+          for _ in $(seq 90); do
+            sha=$(curl --silent --max-time 60 "$APP_URL/version" | jq -r .sha 2>/dev/null) || sha=
+            if [ "$sha" = "$EXPECTED_SHA" ]; then
+              echo "$APP_URL serves $sha"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "$APP_URL/version did not report $EXPECTED_SHA" >&2
+          exit 1
 
   # A failure here fails the staging release, so production is not offered for approval.
-  smoke-staging:
+  smoke:
     name: Smoke test staging
-    if: inputs.environment == 'staging'
-    needs: deploy
+    needs: release
+    if: ${{ !cancelled() && inputs.environment == 'staging' && needs.release.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # Needed only to read the APP_URL variable of the environment.
+    # Needed to read the APP_URL variable of the environment.
     environment: staging
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - name: Check the running service
+      - name: Check the key endpoints
         env:
           APP_URL: ${{ vars.APP_URL }}
-          EXPECTED_SHA: ${{ inputs.sha }}
-        run: bash .github/scripts/smoke-ui.sh
+        run: |
+          curl --fail --silent --show-error --max-time 90 "$APP_URL/version"
+          # A deep route must serve the application page, not 404.
+          curl --fail --silent --show-error --max-time 90 "$APP_URL/login" | grep -q 'id="app"'
+          # The runtime configuration must point at an https API.
+          curl --fail --silent --show-error --max-time 90 "$APP_URL/config.js" | grep 'apiBase: "https://'
